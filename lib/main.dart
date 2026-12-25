@@ -1,59 +1,44 @@
-import 'dart:io' show Platform;
-import 'dart:ui' as ui;
+// ESCA AI Perception (design board 4): detection, counting, tracking and
+// zones on the cameras, from the general pipeline of esca-visiond.
+
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 
-import 'camera_feed.dart';
-import 'camview_controller.dart';
-import 'camview_screen.dart';
-import 'kit/theme.dart';
-import 'kit/widgets.dart';
-import 'vision.dart';
+import 'backend.dart';
+import 'controller.dart';
+import 'kit/kit.dart';
+import 'perception_screen.dart';
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  final shader = await ui.FragmentProgram.fromAsset('shaders/i420.frag');
-
-  // A sensor mounted sideways is set in appinfo.json's "env", which is
-  // where esca-appmanagerd takes per-application settings from.
-  final rotation = int.tryParse(Platform.environment['ESCA_CAMVIEW_ROTATE'] ?? '') ?? 0;
-
-  final controller = CamviewController(
-    frames: NativeFrameSource(),
-    vision: DBusVisionBackend(),
-    rotation: const {0, 90, 180, 270}.contains(rotation) ? rotation : 0,
-  );
-  runApp(CamviewApp(
-    controller: controller,
-    shader: shader,
-    // The camera and the detector are let go before exiting, so the services
-    // do not keep a client that is gone.
-    onBack: () async {
-      await controller.close();
-      closeApplication();
-    },
-  ));
+void main() {
+  final bus = escaBus();
+  final c = PerceptionController(DBusPerceptionBackend(bus));
+  runApp(PerceptionApp(controller: c, status: DBusStatusSource(client: bus), ready: c.start(), tokens: tokensFor(Platform.environment['ESCA_THEME']), initial: _tabFrom(Platform.environment['ESCA_TAB'])));
 }
 
-class CamviewApp extends StatelessWidget {
-  const CamviewApp({
-    super.key,
-    required this.controller,
-    required this.shader,
-    required this.onBack,
-  });
+class PerceptionApp extends StatelessWidget {
+  const PerceptionApp({super.key, required this.controller, required this.status, required this.ready, this.tokens = EscaTokens.dark, this.initial = PTab.live, this.now});
 
-  final CamviewController controller;
-  final ui.FragmentProgram shader;
-  final VoidCallback onBack;
+  final PerceptionController controller;
+  final StatusSource status;
+  final Future<void> ready;
+  final EscaTokens tokens;
+  final PTab initial;
+  final DateTime? now;
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Camera AI',
-      debugShowCheckedModeBanner: false,
-      theme: escaTheme(),
-      home: CamviewScreen(controller: controller, shader: shader, onBack: onBack),
-    );
-  }
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'AI Perception',
+        debugShowCheckedModeBanner: false,
+        theme: escaTheme(tokens),
+        home: EscaSplashGate(
+          ready: ready,
+          splash: const EscaAppSplash(title: 'AI Perception', icon: Icons.center_focus_strong_outlined, waitingFor: 'Connecting to the cameras'),
+          child: PerceptionScreen(c: controller, status: status, initial: initial, now: now),
+        ),
+      );
 }
+
+/// The tab to open on, by name (ESCA_TAB=live): for screenshots and for
+/// other applications that start this one on a given screen.
+PTab _tabFrom(String? name) => PTab.values.where((t) => t.name == name).firstOrNull ?? PTab.values.first;

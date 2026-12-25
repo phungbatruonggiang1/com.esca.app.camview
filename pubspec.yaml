@@ -1,18 +1,16 @@
 name: esca_camview
-description: ESCA camera viewer -- the camera live, with what the detector found drawn over it.
+description: "ESCA AI Perception: detection, counting, tracking and zones on the cameras, from the general pipeline of esca-visiond."
 publish_to: none
-version: 0.2.0
+version: 0.3.0
 
 environment:
   sdk: ">=3.6.0 <4.0.0"
 
-# dbus and ffi are pure Dart; the native half is libesca-camview-bridge,
-# built by its own recipe from native/.
+# dbus is pure Dart, so nothing native is built for the target.
 dependencies:
   flutter:
     sdk: flutter
   dbus: ^0.8.0
-  ffi: ^2.1.0
 
 dev_dependencies:
   flutter_test:
@@ -20,8 +18,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  shaders:
-    - shaders/i420.frag
   fonts:
     - family: BeVietnamPro
       fonts:

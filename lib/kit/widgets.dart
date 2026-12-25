@@ -1,467 +1,332 @@
-// Building blocks every ESCA screen is made of. See theme.dart for why this
-// directory is copied rather than shared.
+// Building blocks of the ESCA screens, one per element of the design canvas
+// (.card, .k, .v, .app/.ic, .pill, .btn, the status bar, the level strip).
 
-import 'dart:io' show exit;
+import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'theme.dart';
 
-/// Ends the application. Each one is its own homescreen process started by
-/// esca-appmanagerd; leaving means exiting, which uncovers ESCA Home beneath
-/// it and lets the manager report the instance as stopped.
-Never closeApplication() => exit(0);
+/// Ends the application: each one is its own process started by
+/// esca-appmanagerd, so leaving means exiting.
+void leaveApp() => SystemNavigator.pop();
 
-/// The backdrop behind every screen: near-black with a faint wash of the
-/// screen's own colour from the top left, so the four applications read as
-/// one family without looking identical.
-class EscaBackground extends StatelessWidget {
-  const EscaBackground({super.key, required this.child, this.tint = EscaColors.accent});
-
-  final Widget child;
-  final Color tint;
-
-  @override
-  Widget build(BuildContext context) {
-    // Expanded to the whole screen: sized by a short child, the wash would
-    // end in a hard edge partway down.
-    return SizedBox.expand(
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 600),
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            center: const Alignment(-0.9, -1.1),
-            radius: 1.6,
-            colors: [
-              Color.lerp(EscaColors.backgroundRaised, tint, 0.10)!,
-              EscaColors.background,
-            ],
-          ),
-        ),
-        child: child,
-      ),
-    );
-  }
-}
-
-/// A rounded surface with a hairline border. Interactive when given [onTap]:
-/// the border lights up under the pointer, which on a board driven by a mouse
-/// is the only hint that something can be clicked.
-class EscaCard extends StatefulWidget {
-  const EscaCard({
-    super.key,
-    required this.child,
-    this.padding = const EdgeInsets.all(20),
-    this.onTap,
-    this.highlight,
-    this.color = EscaColors.surface,
+/// What the status bar shows. Fields left null are drawn as absent, never
+/// as a made-up value.
+class StatusBarData {
+  const StatusBarData({
+    this.link,
+    this.linkUp = false,
+    this.cloudUp,
+    this.temperature,
+    this.temperatureWarn = false,
+    this.powerMode,
+    this.notifications = 0,
   });
 
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-  final VoidCallback? onTap;
-
-  /// Draws the border in this colour, for a card that needs attention.
-  final Color? highlight;
-  final Color color;
-
-  @override
-  State<EscaCard> createState() => _EscaCardState();
+  final String? link;
+  final bool linkUp;
+  final bool? cloudUp;
+  final String? temperature;
+  final bool temperatureWarn;
+  final String? powerMode;
+  final int notifications;
 }
 
-class _EscaCardState extends State<EscaCard> {
-  bool _hover = false;
+/// The 40 px bar at the top of every screen.
+class EscaStatusBar extends StatelessWidget {
+  const EscaStatusBar({super.key, required this.app, this.data = const StatusBarData(), this.now});
+
+  final String app;
+  final StatusBarData data;
+
+  /// Fixed time for screenshots; the live clock otherwise.
+  final DateTime? now;
 
   @override
   Widget build(BuildContext context) {
-    final interactive = widget.onTap != null;
-    final borderColor = widget.highlight ??
-        (interactive && _hover ? EscaColors.accent.withValues(alpha: 0.6) : EscaColors.border);
-    final radius = BorderRadius.circular(EscaRadius.card);
-
-    return MouseRegion(
-      cursor: interactive ? SystemMouseCursors.click : MouseCursor.defer,
-      onEnter: interactive ? (_) => setState(() => _hover = true) : null,
-      onExit: interactive ? (_) => setState(() => _hover = false) : null,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOut,
-        decoration: BoxDecoration(
-          color: interactive && _hover ? EscaColors.surfaceHigh : widget.color,
-          borderRadius: radius,
-          border: Border.all(color: borderColor, width: 1.2),
-          boxShadow: [
-            if (widget.highlight != null)
-              BoxShadow(
-                color: widget.highlight!.withValues(alpha: 0.18),
-                blurRadius: 32,
-                spreadRadius: 1,
-              ),
-          ],
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            borderRadius: radius,
-            onTap: widget.onTap,
-            child: Padding(padding: widget.padding, child: widget.child),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// A square of colour behind an icon: the identity mark of an application or
-/// a section.
-class IconBadge extends StatelessWidget {
-  const IconBadge({
-    super.key,
-    required this.icon,
-    this.color = EscaColors.accent,
-    this.size = 44,
-  });
-
-  final IconData icon;
-  final Color color;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
+    final t = EscaTokens.of(context);
+    final style = TextStyle(fontFamily: kEscaFontFamily, fontSize: 13, color: t.text2,
+        fontFeatures: const [FontFeature.tabularFigures()]);
+    Widget item(IconData icon, Color color, String text) => Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: 6),
+          Text(text, style: style),
+        ]);
     return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(size * 0.3),
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [color.withValues(alpha: 0.32), color.withValues(alpha: 0.12)],
-        ),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
-      ),
-      child: Icon(icon, color: color, size: size * 0.5),
-    );
-  }
-}
-
-/// The bar across the top of every application other than Home: a way back,
-/// what this is, and whatever state belongs beside the title.
-class EscaTopBar extends StatelessWidget {
-  const EscaTopBar({
-    super.key,
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    this.color = EscaColors.accent,
-    this.onBack,
-    this.trailing = const [],
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final Color color;
-
-  /// Shown as a "Home" button when set.
-  final VoidCallback? onBack;
-  final List<Widget> trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
-    return Row(
-      children: [
-        if (onBack != null) ...[
-          BackPill(onPressed: onBack!),
-          const SizedBox(width: 20),
-        ],
-        IconBadge(icon: icon, color: color, size: 48),
-        const SizedBox(width: 14),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(title, style: text.titleLarge, overflow: TextOverflow.ellipsis),
-              const SizedBox(height: 2),
-              Text(subtitle, style: text.bodySmall, overflow: TextOverflow.ellipsis),
-            ],
-          ),
-        ),
-        for (final widget in trailing) ...[const SizedBox(width: 12), widget],
-      ],
-    );
-  }
-}
-
-class BackPill extends StatelessWidget {
-  const BackPill({super.key, required this.onPressed, this.label = 'Home'});
-
-  final VoidCallback onPressed;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return OutlinedButton.icon(
-      onPressed: onPressed,
-      icon: const Icon(Icons.arrow_back_rounded, size: 20),
-      label: Text(label),
-      style: OutlinedButton.styleFrom(
-        foregroundColor: EscaColors.text,
-        side: const BorderSide(color: EscaColors.borderStrong),
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        shape: const StadiumBorder(),
-        textStyle: const TextStyle(fontFamily: kEscaFontFamily, fontWeight: FontWeight.w600),
+      height: 40,
+      color: t.bar,
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      child: DefaultTextStyle(
+        style: style,
+        child: Row(children: [
+          Text('ESCA', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, letterSpacing: 1.0, color: t.text)),
+          const SizedBox(width: 14),
+          Text(app, style: TextStyle(fontSize: 13, color: t.muted)),
+          const Spacer(),
+          if (data.link != null) ...[
+            item(Icons.lan_outlined, data.linkUp ? t.indicatorOk : t.indicatorWarn, data.link!),
+            const SizedBox(width: 18),
+          ],
+          if (data.cloudUp != null) ...[
+            item(Icons.cloud_outlined, data.cloudUp! ? t.indicatorOk : t.muted, 'Cloud'),
+            const SizedBox(width: 18),
+          ],
+          if (data.temperature != null) ...[
+            item(Icons.thermostat_outlined, data.temperatureWarn ? t.indicatorWarn : t.text2, data.temperature!),
+            const SizedBox(width: 18),
+          ],
+          if (data.powerMode != null) ...[Text(data.powerMode!), const SizedBox(width: 18)],
+          item(Icons.notifications_none, t.text2, '${data.notifications}'),
+          const SizedBox(width: 18),
+          _Clock(now: now, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text)),
+        ]),
       ),
     );
   }
 }
 
-/// A short state label with a dot, the dot pulsing while [live].
-class StatusPill extends StatelessWidget {
-  const StatusPill({
-    super.key,
-    required this.label,
-    required this.color,
-    this.live = false,
-  });
+class _Clock extends StatefulWidget {
+  const _Clock({this.now, required this.style});
 
-  final String label;
-  final Color color;
-  final bool live;
+  final DateTime? now;
+  final TextStyle style;
 
   @override
-  Widget build(BuildContext context) {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 250),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(EscaRadius.pill),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          PulseDot(color: color, pulsing: live),
-          const SizedBox(width: 8),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontWeight: FontWeight.w600,
-              fontSize: 13,
-              fontFamily: kEscaFontFamily,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  State<_Clock> createState() => _ClockState();
 }
 
-class PulseDot extends StatefulWidget {
-  const PulseDot({super.key, required this.color, this.pulsing = true, this.size = 8});
+String _hhmm(DateTime d) => '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
 
-  final Color color;
-  final bool pulsing;
-  final double size;
-
-  @override
-  State<PulseDot> createState() => _PulseDotState();
-}
-
-class _PulseDotState extends State<PulseDot> with SingleTickerProviderStateMixin {
-  late final AnimationController _controller =
-      AnimationController(vsync: this, duration: const Duration(milliseconds: 1400));
+class _ClockState extends State<_Clock> {
+  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _sync();
-  }
-
-  @override
-  void didUpdateWidget(PulseDot oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _sync();
-  }
-
-  void _sync() {
-    if (widget.pulsing && !_controller.isAnimating) {
-      _controller.repeat();
-    } else if (!widget.pulsing && _controller.isAnimating) {
-      _controller.stop();
-      _controller.value = 0;
+    if (widget.now == null) {
+      _timer = Timer.periodic(const Duration(seconds: 10), (_) => setState(() {}));
     }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _timer?.cancel();
     super.dispose();
   }
 
   @override
+  Widget build(BuildContext context) => Text(_hhmm(widget.now ?? DateTime.now()), style: widget.style);
+}
+
+/// A large clock: the time, as on the Home screen.
+class EscaBigClock extends StatelessWidget {
+  const EscaBigClock({super.key, this.now});
+
+  final DateTime? now;
+
+  @override
+  Widget build(BuildContext context) => _Clock(
+        now: now,
+        style: const TextStyle(fontSize: 44, fontWeight: FontWeight.w700, height: 1.15,
+            fontFeatures: [FontFeature.tabularFigures()]),
+      );
+}
+
+/// `.card`: a rounded surface with a hairline border.
+class EscaCard extends StatelessWidget {
+  const EscaCard({super.key, required this.child, this.onTap, this.padding = const EdgeInsets.all(16)});
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final EdgeInsets padding;
+
+  @override
   Widget build(BuildContext context) {
-    final size = widget.size;
-    return SizedBox(
-      width: size * 2.4,
-      height: size * 2.4,
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          final t = _controller.value;
-          return Stack(
-            alignment: Alignment.center,
-            children: [
-              if (widget.pulsing)
-                Container(
-                  width: size + size * 1.4 * t,
-                  height: size + size * 1.4 * t,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: widget.color.withValues(alpha: 0.45 * (1 - t)),
-                  ),
-                ),
-              Container(
-                width: size,
-                height: size,
-                decoration: BoxDecoration(shape: BoxShape.circle, color: widget.color),
-              ),
-            ],
-          );
-        },
-      ),
+    final t = EscaTokens.of(context);
+    return Material(
+      color: t.card,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14), side: BorderSide(color: t.line)),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(onTap: onTap, child: Padding(padding: padding, child: child)),
     );
   }
 }
 
-/// One labelled number.
-class MetricTile extends StatelessWidget {
-  const MetricTile({
+/// `.k`: a small upper-case label.
+class EscaLabel extends StatelessWidget {
+  const EscaLabel(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Text(text.toUpperCase(),
+      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, letterSpacing: 0.6, color: EscaTokens.of(context).muted));
+}
+
+/// `.v` with its caption: one measured value.
+class EscaValue extends StatelessWidget {
+  const EscaValue({super.key, required this.value, required this.caption});
+
+  final String value;
+  final String caption;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = EscaTokens.of(context);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(value, style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w700, height: 1.2,
+          fontFeatures: [FontFeature.tabularFigures()])),
+      Text(caption, style: TextStyle(fontSize: 13, color: t.muted)),
+    ]);
+  }
+}
+
+enum PillTone { ok, warn, critical, info }
+
+/// `.pill`: a short state.
+class EscaPill extends StatelessWidget {
+  const EscaPill(this.text, {super.key, this.tone = PillTone.ok});
+
+  final String text;
+  final PillTone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = EscaTokens.of(context);
+    final (bg, fg) = switch (tone) {
+      PillTone.ok => (t.okbg, t.okt),
+      PillTone.warn => (t.wabg, t.wat),
+      PillTone.critical => (t.crbg, t.crt),
+      PillTone.info => (t.blbg, t.blt),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
+      child: Text(text, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: fg)),
+    );
+  }
+}
+
+/// `.btn` and `.btn.g`.
+class EscaButton extends StatelessWidget {
+  const EscaButton(this.label, {super.key, this.onPressed, this.ghost = false, this.compact = false});
+
+  final String label;
+  final VoidCallback? onPressed;
+  final bool ghost;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = EscaTokens.of(context);
+    return FilledButton(
+      onPressed: onPressed,
+      style: FilledButton.styleFrom(
+        backgroundColor: ghost ? t.chip : t.primary,
+        foregroundColor: ghost ? t.text : Colors.white,
+        minimumSize: Size(0, compact ? 36 : 44),
+        padding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18, vertical: compact ? 6 : 10),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        textStyle: const TextStyle(fontFamily: kEscaFontFamily, fontWeight: FontWeight.w600, fontSize: 14),
+      ),
+      child: Text(label),
+    );
+  }
+}
+
+/// `.app` with its `.ic`: an application on the Home grid.
+class EscaAppTile extends StatelessWidget {
+  const EscaAppTile({
     super.key,
     required this.label,
-    required this.value,
-    this.unit = '',
-    this.icon,
-    this.color = EscaColors.text,
+    required this.icon,
+    required this.background,
+    required this.iconColor,
+    this.onTap,
+    this.badge,
+    this.size = 84,
   });
 
   final String label;
-  final String value;
-  final String unit;
-  final IconData? icon;
-  final Color color;
+  final IconData icon;
+  final Color background;
+  final Color iconColor;
+  final VoidCallback? onTap;
+
+  /// A small state shown on the icon's corner, such as "running".
+  final Widget? badge;
+  final double size;
 
   @override
   Widget build(BuildContext context) {
-    final text = Theme.of(context).textTheme;
-    return EscaCard(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              if (icon != null) ...[
-                Icon(icon, size: 16, color: EscaColors.textDim),
-                const SizedBox(width: 6),
-              ],
-              Flexible(
-                child: Text(label.toUpperCase(),
-                    style: text.labelSmall, overflow: TextOverflow.ellipsis),
-              ),
-            ],
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(22),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Stack(clipBehavior: Clip.none, children: [
+          Container(
+            width: size,
+            height: size,
+            decoration: BoxDecoration(color: background, borderRadius: BorderRadius.circular(size * 22 / 84)),
+            child: Icon(icon, size: size * 40 / 84, color: iconColor),
           ),
-          const SizedBox(height: 8),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.baseline,
-            textBaseline: TextBaseline.alphabetic,
-            children: [
-              Flexible(
-                child: Text(
-                  value,
-                  style: text.headlineSmall?.copyWith(
-                    color: color,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              if (unit.isNotEmpty) ...[
-                const SizedBox(width: 4),
-                Text(unit, style: text.bodySmall),
-              ],
-            ],
-          ),
-        ],
-      ),
+          if (badge != null) Positioned(right: -6, top: -6, child: badge!),
+        ]),
+        const SizedBox(height: 10),
+        Text(label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14, height: 1.25)),
+      ]),
     );
   }
 }
 
-/// A fault from a service, shown until [message] goes empty. Faults are shown,
-/// never swallowed: a silent failure looks exactly like a working idle state.
-class FaultBanner extends StatelessWidget {
-  const FaultBanner({super.key, required this.message});
+/// The level strip under the status bar (L1 yellow, L2 orange, L3 red).
+class EscaLevelStrip extends StatelessWidget {
+  const EscaLevelStrip({super.key, required this.level, required this.message, this.onDetails});
 
+  final int level;
   final String message;
+  final VoidCallback? onDetails;
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedSize(
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
-      alignment: Alignment.topCenter,
-      child: message.isEmpty
-          ? const SizedBox(width: double.infinity)
-          : Container(
-              width: double.infinity,
-              margin: const EdgeInsets.only(top: 16),
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-              decoration: BoxDecoration(
-                color: EscaColors.bad.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(EscaRadius.control),
-                border: Border.all(color: EscaColors.bad.withValues(alpha: 0.4)),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.error_outline_rounded, color: EscaColors.bad),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      message,
-                      style: const TextStyle(color: EscaColors.text),
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+    final t = EscaTokens.of(context);
+    final (bg, fg) = switch (level) {
+      1 => (t.wabg, t.wat),
+      2 => (t.l2bg, t.l2t),
+      _ => (t.crbg, t.crt),
+    };
+    return Container(
+      color: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+      child: Row(children: [
+        Expanded(child: Text('L$level · $message', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: fg))),
+        if (onDetails != null)
+          GestureDetector(onTap: onDetails, child: Text('Details',
+              style: TextStyle(fontSize: 15, color: fg, decoration: TextDecoration.underline, decorationColor: fg))),
+      ]),
     );
   }
 }
 
-class SectionTitle extends StatelessWidget {
-  const SectionTitle(this.title, {super.key, this.trailing});
+/// A thin progress bar (splash screens, model loading).
+class EscaProgress extends StatelessWidget {
+  const EscaProgress({super.key, this.value, this.width = 420});
 
-  final String title;
-  final Widget? trailing;
+  final double? value;
+  final double width;
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: Row(
-        children: [
-          Text(title, style: Theme.of(context).textTheme.titleMedium),
-          const Spacer(),
-          if (trailing != null) trailing!,
-        ],
+    final t = EscaTokens.of(context);
+    return SizedBox(
+      width: width,
+      height: 8,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: LinearProgressIndicator(value: value, backgroundColor: t.chip, color: t.primary),
       ),
     );
   }

@@ -4,6 +4,8 @@ analyzer:
   exclude:
     - build/**
     - linux/**
+    - oe-workdir/**
+    - oe-logs/**
   language:
     strict-casts: true
     strict-raw-types: true

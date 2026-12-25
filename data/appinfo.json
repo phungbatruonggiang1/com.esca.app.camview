@@ -1,6 +1,6 @@
 {
   "id": "vn.sparc.esca.camview",
-  "title": "Camera",
+  "title": "AI Perception",
   "type": "native",
   "main": "/usr/bin/esca-camview",
   "user": "weston",

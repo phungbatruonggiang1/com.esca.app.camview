@@ -1,248 +1,239 @@
-// Camera frames, from esca-camerad's shared memory to a texture.
+// Camera frames from esca-camerad's shared-memory ring, in pure Dart.
 //
-// libesca-camview-bridge does the native half: claim the camera, wait for a
-// frame, copy it out as packed I420. It blocks, so it runs on its own
-// isolate. The bytes go straight to the GPU as they are and shaders/i420.frag
-// turns them into colour there: on a Pi 4 converting on the CPU, and
-// uploading four bytes a pixel instead of one and a half, cost more than a
-// core and held the picture under 20 fps.
+// Every source of esca-camerad is also a camera of the ring at a small CPU
+// size (640 × 360 NV12 by default, SDD-31 FR05): Camera1 Open, StartCamera
+// and GetBufferInfo name the ring under /dev/shm. The ring is a header, one
+// small record per slot, then the slots; the writer publishes the newest
+// complete frame's sequence number, and a reader takes that slot, checking
+// the slot still holds the same frame after copying it.
+//
+//   Header   u32 magic 'ESCA', version, width, height, stride, fourcc, fps,
+//            slot_count, slot_size, reserved; u64 latest_seq     (48 bytes)
+//   SlotMeta u64 seq, u64 timestamp_ns, u32 bytes_used, reserved (24 bytes)
+//
+// Frames are read a few times a second for the screen; the pipeline itself
+// gets them zero-copy from Camera1.OpenStream and never goes through here.
 
 import 'dart:async';
-import 'dart:ffi';
-import 'dart:isolate';
+import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:ffi/ffi.dart';
+import 'package:dbus/dbus.dart';
 
-/// One frame ready to draw: the I420 bytes as an RGBA image a quarter of the
-/// capture width wide and one and a half times its height tall, four bytes
-/// to a texel. Only meaningful through shaders/i420.frag.
-class CameraFrame {
-  CameraFrame(this.planes, this.sequence, this.width, this.height);
+import 'kit/kit.dart';
 
-  final ui.Image planes;
-  final int sequence;
+const kRingMagic = 0x45534341;
+const kNv12 = 0x3231564E;
+const kHeaderBytes = 48;
+const kSlotMetaBytes = 24;
 
-  /// Capture size in pixels, before rotation.
-  final int width, height;
+/// What a ring holds, from its header.
+class RingFormat {
+  const RingFormat(this.width, this.height, this.stride, this.fourcc, this.slots, this.slotSize);
+
+  final int width, height, stride, fourcc, slots, slotSize;
 }
 
-sealed class FeedEvent {}
+/// One frame copied out of the ring.
+class RawFrame {
+  const RawFrame(this.sequence, this.timestampNs, this.bytes, this.format);
 
-class FeedOpened extends FeedEvent {
-  FeedOpened(this.width, this.height);
-
-  /// Capture size, before rotation.
-  final int width, height;
+  final int sequence, timestampNs;
+  final Uint8List bytes;
+  final RingFormat format;
 }
 
-class FeedFrame extends FeedEvent {
-  FeedFrame(this.frame);
-  final CameraFrame frame;
+/// Reads a ring by its file (/dev/shm/<name>).
+class RingReader {
+  RingReader(this.path);
+
+  final String path;
+  RandomAccessFile? _f;
+  RingFormat? format;
+  int _last = 0;
+
+  Future<bool> open() async {
+    try {
+      _f = await File(path).open();
+      final h = ByteData.sublistView(await _f!.read(kHeaderBytes));
+      if (h.lengthInBytes < kHeaderBytes || h.getUint32(0, Endian.little) != kRingMagic) {
+        await close();
+        return false;
+      }
+      int u(int i) => h.getUint32(i * 4, Endian.little);
+      format = RingFormat(u(2), u(3), u(4), u(5), u(7), u(8));
+      return true;
+    } catch (_) {
+      await close();
+      return false;
+    }
+  }
+
+  /// The newest frame, or null when there is none newer than the last read
+  /// (or the writer overwrote it while it was being copied).
+  Future<RawFrame?> next() async {
+    final f = _f, fmt = format;
+    if (f == null || fmt == null || fmt.slots == 0) return null;
+    await f.setPosition(40);
+    final latest = ByteData.sublistView(await f.read(8)).getUint64(0, Endian.little);
+    if (latest == 0 || latest == _last) return null;
+    final index = latest % fmt.slots;
+    final metaAt = kHeaderBytes + kSlotMetaBytes * index;
+    await f.setPosition(metaAt);
+    final meta = ByteData.sublistView(await f.read(kSlotMetaBytes));
+    if (meta.getUint64(0, Endian.little) != latest) return null;
+    final ts = meta.getUint64(8, Endian.little);
+    final used = meta.getUint32(16, Endian.little);
+    if (used > fmt.slotSize) return null;
+    await f.setPosition(kHeaderBytes + kSlotMetaBytes * fmt.slots + index * fmt.slotSize);
+    final bytes = await f.read(used);
+    await f.setPosition(metaAt);
+    final after = ByteData.sublistView(await f.read(8)).getUint64(0, Endian.little);
+    if (after != latest) return null; // torn: take the next one
+    _last = latest;
+    return RawFrame(latest, ts, bytes, fmt);
+  }
+
+  Future<void> close() async {
+    await _f?.close();
+    _f = null;
+  }
 }
 
-class FeedFailed extends FeedEvent {
-  FeedFailed(this.message);
-  final String message;
+/// NV12 (a Y plane, then interleaved U and V at half size) to RGBA, BT.601
+/// limited range, as the decoders produce it.
+Uint8List nv12ToRgba(Uint8List src, int width, int height, int stride) {
+  final out = Uint8List(width * height * 4);
+  final uvBase = stride * height;
+  for (var y = 0; y < height; y++) {
+    final row = y * stride;
+    final uvRow = uvBase + (y >> 1) * stride;
+    var o = y * width * 4;
+    for (var x = 0; x < width; x++) {
+      final yy = src[row + x] - 16;
+      final uvAt = uvRow + (x & ~1);
+      final u = uvAt + 1 < src.length ? src[uvAt] - 128 : 0;
+      final v = uvAt + 1 < src.length ? src[uvAt + 1] - 128 : 0;
+      final c = 298 * (yy < 0 ? 0 : yy);
+      final r = (c + 409 * v + 128) >> 8;
+      final g = (c - 100 * u - 208 * v + 128) >> 8;
+      final b = (c + 516 * u + 128) >> 8;
+      out[o++] = r < 0 ? 0 : (r > 255 ? 255 : r);
+      out[o++] = g < 0 ? 0 : (g > 255 ? 255 : g);
+      out[o++] = b < 0 ? 0 : (b > 255 ? 255 : b);
+      out[o++] = 255;
+    }
+  }
+  return out;
 }
 
+/// Frames ready to draw.
 abstract interface class FrameSource {
-  /// Opens the camera and starts delivering. Events end with [FeedFailed] or
-  /// when [stop] completes.
-  Stream<FeedEvent> start();
-
-  /// Releases the camera. Completes once the native side has let go, so the
-  /// process can exit without leaving esca-camerad a client that never left.
+  /// Starts [source] and delivers its frames until [stop].
+  Stream<ui.Image> start(String source);
   Future<void> stop();
 }
 
-// --- the native library ---------------------------------------------------
+/// Camera1 legacy face (Open, StartCamera, GetBufferInfo) plus the ring.
+class CameraRingSource implements FrameSource {
+  CameraRingSource(this._c, {this.fps = 12, this.shmDir = '/dev/shm'});
 
-typedef _OpenNative = Pointer<Void> Function(Pointer<Utf8>, Int32);
-typedef _Open = Pointer<Void> Function(Pointer<Utf8>, int);
-typedef _CloseNative = Void Function(Pointer<Void>);
-typedef _Close = void Function(Pointer<Void>);
-typedef _SizeNative = Int32 Function(Pointer<Void>);
-typedef _Size = int Function(Pointer<Void>);
-typedef _NextNative = Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32, Pointer<Uint64>);
-typedef _Next = int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Uint64>);
+  final DBusClient _c;
+  final double fps;
+  final String shmDir;
+  static const _cam = 'vn.sparc.esca.Camera1';
 
-const _library = 'libesca-camview-bridge.so';
-
-/// Frames the screen may hold at once. One more buffer than that is
-/// allocated, so the isolate always has one to fill that nobody is reading.
-const _credits = 2;
-const _buffers = _credits + 1;
-
-/// The isolate. It fills native buffers both isolates can see and sends only
-/// which one is ready; a frame is never copied between isolates. Frames go
-/// out only while the UI holds credits for them, so when drawing falls
-/// behind, the isolate waits instead of piling up frames to throw away.
-Future<void> _frameLoop(SendPort out) async {
-  final commands = ReceivePort();
-  out.send(commands.sendPort);
-
-  final DynamicLibrary lib;
-  try {
-    lib = DynamicLibrary.open(_library);
-  } on ArgumentError catch (e) {
-    out.send(['error', 'cannot load $_library: $e']);
-    commands.close();
-    return;
-  }
-  final open = lib.lookupFunction<_OpenNative, _Open>('escv_open');
-  final close = lib.lookupFunction<_CloseNative, _Close>('escv_close');
-  final width = lib.lookupFunction<_SizeNative, _Size>('escv_width');
-  final height = lib.lookupFunction<_SizeNative, _Size>('escv_height');
-  final size = lib.lookupFunction<_SizeNative, _Size>('escv_i420_size');
-  final next = lib.lookupFunction<_NextNative, _Next>('escv_next_i420');
-
-  final error = calloc<Uint8>(256);
-  final camera = open(error.cast<Utf8>(), 256);
-  if (camera == nullptr) {
-    out.send(['error', error.cast<Utf8>().toDartString()]);
-    calloc.free(error);
-    commands.close();
-    return;
-  }
-  calloc.free(error);
-
-  final bytes = size(camera);
-  final buffers = [for (var i = 0; i < _buffers; i++) calloc<Uint8>(bytes)];
-  out.send([
-    'opened',
-    width(camera),
-    height(camera),
-    bytes,
-    [for (final b in buffers) b.address]
-  ]);
-
-  var credits = _credits;
-  var running = true;
-  Completer<void>? wake;
-  commands.listen((message) {
-    if (message == 'ack') {
-      credits++;
-    } else if (message == 'stop') {
-      running = false;
-    }
-    wake?.complete();
-    wake = null;
-  });
-
-  final sequence = calloc<Uint64>();
-  var slot = 0;
-  while (running) {
-    if (credits == 0) {
-      wake = Completer<void>();
-      await wake!.future;
-      continue;
-    }
-    // A short timeout keeps a stop request from waiting on a camera that
-    // has gone quiet.
-    if (next(camera, buffers[slot], 250, sequence) == 1) {
-      credits--;
-      out.send(['frame', sequence.value, slot]);
-      slot = (slot + 1) % _buffers;
-    }
-    // Lets the command port deliver acks and stop between frames.
-    await Future<void>.delayed(Duration.zero);
-  }
-
-  close(camera);
-  // Freed only now: until 'closed' arrives the UI may still be reading one.
-  for (final buffer in buffers) {
-    calloc.free(buffer);
-  }
-  calloc.free(sequence);
-  commands.close();
-  out.send(['closed']);
-}
-
-class NativeFrameSource implements FrameSource {
-  Isolate? _isolate;
-  SendPort? _commands;
-  ReceivePort? _port;
-  StreamController<FeedEvent>? _events;
-  Completer<void>? _closed;
+  int? _handle;
+  RingReader? _ring;
+  Timer? _timer;
+  StreamController<ui.Image>? _out;
+  bool _busy = false;
 
   @override
-  Stream<FeedEvent> start() {
-    final events = _events = StreamController<FeedEvent>();
-    final port = _port = ReceivePort();
-    _closed = Completer<void>();
-    var width = 0, height = 0, bytes = 0;
-    var buffers = const <int>[];
+  Stream<ui.Image> start(String source) {
+    unawaited(stop());
+    final out = StreamController<ui.Image>();
+    _out = out;
+    unawaited(_open(source, out));
+    return out.stream;
+  }
 
-    port.listen((message) async {
-      if (message is SendPort) {
-        _commands = message;
+  Future<void> _open(String source, StreamController<ui.Image> out) async {
+    try {
+      final h = (await escaCall(_c, _cam, 'Open', [DBusString(source)])).first.asInt32();
+      if (h < 0) throw EscaCallException('vn.sparc.esca.Error.Unavailable', 'camera $source cannot be opened');
+      if (_out != out) {
+        // Stopped while opening: give the camera back.
+        await _release(null, h, null);
         return;
       }
-      final m = message as List<Object?>;
-      switch (m[0]) {
-        case 'opened':
-          width = m[1]! as int;
-          height = m[2]! as int;
-          bytes = m[3]! as int;
-          buffers = (m[4]! as List<Object?>).cast<int>();
-          events.add(FeedOpened(width, height));
-        case 'frame':
-          final pixels = Pointer<Uint8>.fromAddress(buffers[m[2]! as int]).asTypedList(bytes);
-          // The engine takes its own copy here; after that the buffer is the
-          // isolate's again, and the credit goes back.
-          final buffer = await ui.ImmutableBuffer.fromUint8List(pixels);
-          _commands?.send('ack');
-          final image = await _toImage(buffer, width ~/ 4, height * 3 ~/ 2);
-          if (events.isClosed) {
-            image.dispose();
-          } else {
-            events.add(FeedFrame(CameraFrame(image, m[1]! as int, width, height)));
-          }
-        case 'error':
-          events.add(FeedFailed(m[1]! as String));
-          _finish();
-        case 'closed':
-          _finish();
+      _handle = h;
+      await escaCall(_c, _cam, 'StartCamera', [DBusInt32(h)]);
+      String? name;
+      for (var i = 0; i < 50 && (name == null || name.isEmpty); i++) {
+        final info = await escaCall(_c, _cam, 'GetBufferInfo', [DBusInt32(h)]);
+        name = (info.first as DBusStruct).children.first.asString();
+        if (name.isEmpty) await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-    });
-
-    Isolate.spawn(_frameLoop, port.sendPort, debugName: 'camera')
-        .then((isolate) => _isolate = isolate);
-    return events.stream;
+      if (name == null || name.isEmpty) throw const EscaCallException('vn.sparc.esca.Error.Unavailable', 'camera is not streaming');
+      final ring = RingReader('$shmDir/$name');
+      if (!await ring.open()) throw EscaCallException('vn.sparc.esca.Error.Unavailable', 'cannot read $name');
+      if (_out != out) {
+        await ring.close();
+        return;
+      }
+      _ring = ring;
+      _timer = Timer.periodic(Duration(microseconds: (1e6 / fps).round()), (_) => _tick(out));
+    } catch (e) {
+      if (!out.isClosed) out.addError(e);
+    }
   }
 
-  static Future<ui.Image> _toImage(ui.ImmutableBuffer buffer, int width, int height) async {
-    final descriptor = ui.ImageDescriptor.raw(buffer,
-        width: width, height: height, pixelFormat: ui.PixelFormat.rgba8888);
-    final codec = await descriptor.instantiateCodec();
-    final frame = await codec.getNextFrame();
-    codec.dispose();
-    descriptor.dispose();
-    buffer.dispose();
-    return frame.image;
-  }
-
-  void _finish() {
-    _port?.close();
-    _events?.close();
-    if (!(_closed?.isCompleted ?? true)) _closed!.complete();
+  Future<void> _tick(StreamController<ui.Image> out) async {
+    if (_busy || out.isClosed) return;
+    _busy = true;
+    try {
+      final f = await _ring?.next();
+      if (f != null && f.format.fourcc == kNv12) {
+        final rgba = nv12ToRgba(f.bytes, f.format.width, f.format.height, f.format.stride);
+        final done = Completer<ui.Image>();
+        ui.decodeImageFromPixels(rgba, f.format.width, f.format.height, ui.PixelFormat.rgba8888, done.complete);
+        final img = await done.future;
+        if (!out.isClosed) {
+          out.add(img);
+        } else {
+          img.dispose();
+        }
+      }
+    } catch (_) {
+      // A frame lost; the next tick tries again.
+    } finally {
+      _busy = false;
+    }
   }
 
   @override
-  Future<void> stop() async {
-    final commands = _commands;
-    if (commands == null) {
-      _isolate?.kill();
-      _finish();
-      return;
+  Future<void> stop() {
+    // Take what is running now, synchronously, so a start() right after
+    // this call is not undone by the rest of it.
+    _timer?.cancel();
+    _timer = null;
+    final ring = _ring, h = _handle, out = _out;
+    _ring = null;
+    _handle = null;
+    _out = null;
+    return _release(ring, h, out);
+  }
+
+  Future<void> _release(RingReader? ring, int? h, StreamController<ui.Image>? out) async {
+    await ring?.close();
+    if (h != null) {
+      try {
+        await escaCall(_c, _cam, 'StopCamera', [DBusInt32(h), const DBusBoolean(false)]);
+        await escaCall(_c, _cam, 'Close', [DBusInt32(h)]);
+      } catch (_) {}
     }
-    commands.send('stop');
-    // Bounded: an isolate wedged in the native call must not keep the
-    // application from closing.
-    await _closed!.future.timeout(const Duration(seconds: 2), onTimeout: () {
-      _isolate?.kill(priority: Isolate.immediate);
-      _finish();
-    });
+    await out?.close();
   }
 }

@@ -16,3 +16,6 @@ test_screenshots/
 # Yocto externalsrc
 oe-logs
 oe-workdir
+
+# AOT snapshot left by the Yocto build
+libapp.so
